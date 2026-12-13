@@ -216,6 +216,7 @@ CREATE TABLE IF NOT EXISTS kv (
       SqliteStore._disposeStatements(db);
       db.close();
     }
+    SqliteStore._clearCaches();
     _db = null;
     _path = null;
   }
@@ -316,6 +317,39 @@ class SqliteStore extends KvStore {
     return _stmts[sql] ??= db.prepare(sql);
   }
 
+  /// Decoded rows read through [get], valid only for [_cacheFor].
+  ///
+  /// A settings read happens inside `build`, and the same object-valued row is
+  /// commonly read once per field. Keeping the decoded value means those reads
+  /// do not each become a prepared SELECT and a JSON decode. `null` is a real
+  /// entry too: it records an absent row, so a missing key is just as cheap.
+  final Map<String, Object?> _cache = {};
+  Database? _cacheFor;
+
+  /// Drops decoded values after SQLite is written outside this store's API.
+  ///
+  /// Backup restore writes rows directly to keep the whole merge in one
+  /// transaction and defer notifications until commit. It calls this before
+  /// reading a row back to notify its listeners.
+  void invalidateCache({String? key}) {
+    if (key == null) {
+      _cache.clear();
+    } else {
+      _cache.remove(key);
+    }
+  }
+
+  static void _clearCaches() {
+    for (final reference in _stores.toList()) {
+      final store = reference.target;
+      if (store == null) {
+        _stores.remove(reference);
+        continue;
+      }
+      store.invalidateCache();
+    }
+  }
+
   static const _sqlGet = 'SELECT value FROM kv WHERE store = ? AND key = ?;';
   static const _sqlSet =
       'INSERT INTO kv (store, key, value, updated_at) VALUES (?, ?, ?, ?) '
@@ -359,31 +393,61 @@ class SqliteStore extends KvStore {
 
   @override
   T? get<T extends Object>(String key, {StoreFromObj<T>? fromObj}) {
-    final rows = _stmt(_sqlGet).select([name, key]);
-    if (rows.isEmpty) return null;
-
-    final Object? val;
-    try {
-      val = json.decode(rows.first['value'] as String);
-    } catch (e) {
-      dprintWarn('get("$key")', 'stored value is not JSON: $e');
-      return null;
+    final db = _db;
+    if (!identical(db, _cacheFor)) {
+      _cache.clear();
+      _cacheFor = db;
     }
 
-    if (val is T) return val;
-    if (val == null) return null;
+    final Object? val;
+    if (_cache.containsKey(key)) {
+      val = _cache[key];
+    } else {
+      final rows = _stmt(_sqlGet).select([name, key]);
+      if (rows.isEmpty) {
+        _cache[key] = null;
+        return null;
+      }
+
+      try {
+        val = json.decode(rows.first['value'] as String);
+      } catch (e) {
+        dprintWarn('get("$key")', 'stored value is not JSON: $e');
+        return null;
+      }
+      _cache[key] = val;
+    }
+
+    // The cached graph is shared by every caller. Hand out a copy rather than
+    // letting one caller's map/list mutation become another's next value.
+    final value = _copyJsonValue(val);
+    if (value is T) return value;
+    if (value == null) return null;
 
     if (fromObj != null) {
       try {
-        final converted = fromObj(val);
+        final converted = fromObj(value);
         if (converted is T) return converted;
       } catch (_) {
         dprintWarn('get("$key")', 'fromObj failed for key "$key"');
       }
     }
 
-    dprintWarn('get("$key")', 'is: ${val.runtimeType}');
+    dprintWarn('get("$key")', 'is: ${value.runtimeType}');
     return null;
+  }
+
+  static Object? _copyJsonValue(Object? value) {
+    if (value is Map) {
+      return <String, dynamic>{
+        for (final entry in value.entries)
+          entry.key as String: _copyJsonValue(entry.value),
+      };
+    }
+    if (value is List) {
+      return <dynamic>[for (final item in value) _copyJsonValue(item)];
+    }
+    return value;
   }
 
   @override
@@ -421,6 +485,7 @@ class SqliteStore extends KvStore {
       return false;
     }
 
+    invalidateCache(key: key);
     if (updateLastUpdateTsOnSet) updateLastUpdateTs(key: key);
     _listeners.notify(key);
     return true;
@@ -465,6 +530,7 @@ class SqliteStore extends KvStore {
   @override
   bool remove(String key, {bool? updateLastUpdateTsOnRemove}) {
     _stmt(_sqlRemove).execute([name, key]);
+    invalidateCache(key: key);
     updateLastUpdateTsOnRemove ??= this.updateLastUpdateTsOnRemove;
     if (updateLastUpdateTsOnRemove) updateLastUpdateTs(key: key);
     _listeners.notify(key);
@@ -493,6 +559,7 @@ class SqliteStore extends KvStore {
             [name, ...cleared],
           );
         }
+        invalidateCache();
 
         final shouldUpdateLastUpdateTs =
             updateLastUpdateTsOnClear ?? this.updateLastUpdateTsOnClear;
@@ -590,6 +657,7 @@ class SqliteStore extends KvStore {
         // Some errors make SQLite roll the whole transaction back on their
         // own, taking the savepoint with it. Nothing left to undo.
       }
+      _clearCaches();
       rethrow;
     } finally {
       _transactDepth--;
